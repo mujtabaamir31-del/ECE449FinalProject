@@ -1,0 +1,5 @@
+# Local backups and environment (not part of the project)
+scott_dick_controller_backup*.py
+.venv/
+__pycache__/
+.DS_Store
