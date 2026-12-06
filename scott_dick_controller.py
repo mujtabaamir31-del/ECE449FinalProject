@@ -35,7 +35,20 @@ BEST_GENOME = [47.35496204287006, 110.02642290860545, 121.86854273940207, 301.47
                15.68174734963656, 70.30219737331458, 0.28216602167341553, 0.741726438936508, -0.33699415925022064, 
                0.32273897482879593, 0.1191443506215624, 0.3084465477664654, 0.502332251319624, 266.0860567698379]
 class ScottDickController(KesslerController):
-    def __init__(self, genome=None):
+    def __init__(self, genome=None, enable_mines=True, debug_mines=False):
+        self.enable_mines = enable_mines
+        self.debug_mines = debug_mines
+        self.mine_requests = 0
+        self.mine_checks = 0
+        self.mine_max_hits = 0
+        self.mine_escape_until = -1
+        self.mine_drop_frame = -1
+        self.mine_position = None
+        self.mine_plan = np.empty((0, 2))
+        self.mine_rejected_paths = 0
+        self.mine_rejected_fuzzy = 0
+        self.mine_emergency_replans = 0
+        self.mine_fire_frames = 0
         self.eval_frames = 0 #What is this?
 
         if genome is None: #
@@ -54,7 +67,7 @@ class ScottDickController(KesslerController):
         ) = genome
 
         near_start, near_end, far_start, far_end = sorted([near_start, near_end, far_start, far_end])
-        self.threat_horizon = 3.0
+        self.threat_horizon = 6.0
         self.threat_safety = 150
         self.dodge_activation = 5
         self.dodge_blend = dodge_blend
@@ -235,11 +248,265 @@ class ScottDickController(KesslerController):
         self.position_sim = ctrl.ControlSystemSimulation(self.position_control)
         self.thrust_sim = ctrl.ControlSystemSimulation(self.thrust_control)
 
-        
-    def actions(self, ship_state: Dict, game_state: Dict) -> Tuple[float, float, bool]:
+        # Mine FIS: three predicted hits minimum, safe blast clearance,
+        # and enough clearance from asteroids along the entire escape route.
+        mine_hits = ctrl.Antecedent(np.arange(0, 11, 1), 'mine_hits')
+        escape_dist = ctrl.Antecedent(np.arange(0, 701, 1), 'escape_dist')
+        path_clear = ctrl.Antecedent(np.arange(0, 101, 1), 'path_clear')
+        mine_desire = ctrl.Consequent(np.linspace(0, 1, 101), 'mine_desire')
+        mine_hits['few'] = fuzz.zmf(mine_hits.universe, 2, 3)
+        mine_hits['many'] = fuzz.smf(mine_hits.universe, 2, 3)
+        escape_dist['unsafe'] = fuzz.zmf(escape_dist.universe, 200, 260)
+        escape_dist['safe'] = fuzz.smf(escape_dist.universe, 200, 260)
+        path_clear['risky'] = fuzz.zmf(path_clear.universe, 12, 35)
+        path_clear['clear'] = fuzz.smf(path_clear.universe, 12, 35)
+        mine_desire['no'] = fuzz.trimf(mine_desire.universe, [0, 0, 0.5])
+        mine_desire['yes'] = fuzz.trimf(mine_desire.universe, [0.5, 1, 1])
+        self.mine_control = ctrl.ControlSystem([
+            ctrl.Rule(mine_hits['few'] | escape_dist['unsafe'] | path_clear['risky'],
+                      mine_desire['no']),
+            ctrl.Rule(mine_hits['many'] & escape_dist['safe'] & path_clear['clear'],
+                      mine_desire['yes'])
+        ])
+        self.mine_sim = ctrl.ControlSystemSimulation(self.mine_control)
+
+    @staticmethod
+    def _wrapped_delta(a, b, size):
+        """Conservative shortest displacement on a wrapping map."""
+        return (a - b + size / 2) % size - size / 2
+
+    @staticmethod
+    def _forecast_asteroids(game_state, steps):
+        """Positions for each future game frame; assumes no asteroid splits."""
+        asteroids = list(game_state['asteroids'])
+        size = np.asarray(game_state['map_size'], dtype=float)
+        p = np.asarray([a['position'] for a in asteroids], dtype=float).reshape(-1, 2)
+        v = np.asarray([a['velocity'] for a in asteroids], dtype=float).reshape(-1, 2)
+        radii = np.asarray([a['radius'] for a in asteroids], dtype=float)
+        t = np.arange(1, steps + 1) * game_state['delta_time']
+        return (p[None, :, :] + t[:, None, None] * v[None, :, :]) % size, radii
+
+    @staticmethod
+    def _simulate_paths(ship_state, game_state, plans):
+        """Approximate Kessler's signed-speed/heading dynamics at game frequency.
+
+        plans[candidate, frame] is (thrust, turn_rate). Midpoint integration
+        handles drag, reverse thrust and speed saturation; the real engine
+        integrates analytically. Safety margins absorb small numerical errors.
+        """
+        dt = game_state['delta_time']
+        size = np.asarray(game_state['map_size'], dtype=float)
+        drag, vmax = ship_state['drag'], ship_state['max_speed']
+        count, steps, _ = plans.shape
+        pos = np.tile(np.asarray(ship_state['position'], dtype=float), (count, 1))
+        heading = np.full(count, math.radians(ship_state['heading']), dtype=float)
+        speed = np.full(count, ship_state['speed'], dtype=float)
+        result = np.empty((count, steps, 2), dtype=float)
+        # Two half steps improve accuracy at the zero and max-speed boundaries.
+        h = dt / 2
+        for k in range(steps):
+            thrust = plans[:, k, 0]
+            omega = np.deg2rad(plans[:, k, 1])
+            for _ in range(2):
+                sign = np.where(abs(speed) > 1e-10, np.sign(speed), np.sign(thrust))
+                acc = thrust - drag * sign
+                acc = np.where((abs(speed) <= 1e-10) & (abs(thrust) <= drag), 0, acc)
+                new_speed = speed + acc * h
+                crosses = (speed * new_speed < 0)
+                # If the ship crosses zero, apply drag in the opposite direction.
+                stop_t = np.divide(-speed, acc, out=np.zeros_like(speed), where=abs(acc)>1e-10)
+                after_zero = np.sign(thrust) * np.maximum(abs(thrust)-drag, 0) * np.maximum(h-stop_t, 0)
+                new_speed = np.where(crosses, after_zero, new_speed)
+                new_speed = np.clip(new_speed, -vmax, vmax)
+                middle = heading + omega * h / 2
+                travel = (speed + new_speed) * h / 2
+                pos = (pos + travel[:, None] * np.column_stack((np.cos(middle), np.sin(middle)))) % size
+                speed = new_speed
+                heading += omega * h
+            result[:, k] = pos
+        return result
+
+    def _candidate_plans(self, ship_state, game_state, steps, thrust, turn_rate, previous=None):
+        """Sample straight and curved paths, with optional boost then coast.
+
+        Include plans starting with the ordinary fuzzy command, so that shooting
+        and dodging remain possible. The previous remaining plan is a fallback.
+        """
+        dt = game_state['delta_time']
+        low, high = ship_state['thrust_range']
+        left, right = ship_state['turn_rate_range']
+        prefix = min(steps, max(1, round(0.1 / dt)))
+        plans = []
+        # A normal-command-only route is preferred whenever it is safe.
+        plans.append(np.tile([thrust, turn_rate], (steps, 1)))
+        for power in (max(low, -420), 0.0, min(high, 420)):
+            for angle in (-90, -45, 0, 45, 90):
+                # Turn at a legal rate for just long enough to reach the offset.
+                rate = left if angle < 0 else right if angle > 0 else 0.0
+                turn_steps = min(steps, max(0, round(abs(angle / rate) / dt))) if rate else 0
+                for boost in (0.9, 1.6, steps * dt):
+                    base = np.zeros((steps, 2), dtype=float)
+                    base[:min(steps, round(boost / dt)), 0] = power
+                    base[:turn_steps, 1] = rate
+                    plans.append(base)
+                    # Permit the existing fuzzy thrust and targeting for the next
+                    # 0.1 seconds, followed by a planned escape.
+                    aimed = base.copy()
+                    aimed[:prefix] = [thrust, turn_rate]
+                    plans.append(aimed)
+                    # Keep the fuzzy turn even if thrust must change to escape.
+                    aimed_turn = base.copy()
+                    aimed_turn[:prefix, 1] = turn_rate
+                    plans.append(aimed_turn)
+        if previous is not None and len(previous) == steps:
+            plans.append(previous.copy())
+        return np.asarray(plans, dtype=float)
+
+    def _evaluate_mine_paths(self, ship_state, game_state, plans, asteroid_path,
+                             radii, mine_position=None):
+        """Return blast distance, minimum path clearance, and predicted hits."""
+        size = np.asarray(game_state['map_size'], dtype=float)
+        paths = self._simulate_paths(ship_state, game_state, plans)
+        # The engine places a new mine AFTER the ship moves on the drop frame.
+        centers = paths[:, 0] if mine_position is None else np.broadcast_to(mine_position, paths[:, 0].shape)
+        # Actual mine collision checks use ordinary coordinates, not wrapped distance.
+        # Use wrapped distance for OUR safety as an extra conservative check.
+        blast = np.linalg.norm(self._wrapped_delta(paths[:, -1], centers, size), axis=-1)
+        # Check every game frame, not just the final escape position.
+        clear = np.full(len(plans), 1000.0)
+        ship_radius = ship_state['radius']
+        if len(radii):
+            for k in range(paths.shape[1]):
+                delta = self._wrapped_delta(paths[:, k, None, :], asteroid_path[k, None, :, :], size)
+                gap = np.linalg.norm(delta, axis=-1) - radii[None, :] - ship_radius
+                clear = np.minimum(clear, gap.min(axis=1))
+            # Use direct distance exactly as the game does for mine hits.
+            # A small extra margin avoids counting borderline contacts.
+            dist = np.linalg.norm(asteroid_path[-1, None, :, :] - centers[:, None, :], axis=-1)
+            hits = np.sum(dist <= 150.0 + radii[None, :] - 5.0, axis=1)
+        else:
+            hits = np.zeros(len(plans), dtype=int)
+        return centers, blast, clear, hits
+
+    def _mine_plan_choice(self, ship_state, game_state, thrust, turn_rate, steps,
+                          mine_position=None, previous=None):
+        asteroid_path, radii = self._forecast_asteroids(game_state, steps)
+        deploying = mine_position is None
+        if deploying:
+            # Fast rejection: no candidate can deploy a mine more than one frame
+            # of maximum-speed travel from the current ship position.
+            if len(radii) < 3:
+                return None
+            size = np.asarray(game_state['map_size'], dtype=float)
+            delta = self._wrapped_delta(asteroid_path[-1], np.asarray(ship_state['position']), size)
+            possible = np.count_nonzero(np.linalg.norm(delta, axis=-1) <= 150 + radii + ship_state['max_speed'] * game_state['delta_time'])
+            self.mine_max_hits = max(self.mine_max_hits, int(possible))
+            if possible < 3:
+                return None
+        plans = self._candidate_plans(ship_state, game_state, steps, thrust, turn_rate, previous)
+        centers, blast, clear, hits = self._evaluate_mine_paths(ship_state, game_state, plans, asteroid_path, radii, mine_position)
+        # 170 m is lethal contact (blast radius + ship radius). Require a margin.
+        blast_min = 220.0 if deploying else 195.0
+        path_min = 18.0 if deploying else 12.0
+        viable = (blast >= blast_min) & (clear >= path_min)
+        if deploying:
+            viable &= hits >= 3
+            self.mine_max_hits = max(self.mine_max_hits, int(hits.max()))
+            if not np.any(viable):
+                self.mine_rejected_paths += 1
+                return None
+        # Prefer normal fuzzy movement/aim for the next command when it is safe.
+        aim_cost = abs(plans[:, 0, 1] - turn_rate) / 180
+        thrust_cost = abs(plans[:, 0, 0] - thrust) / 480
+        rating = np.minimum(blast - blast_min, 100) * 0.35 + np.minimum(clear - path_min, 70) * 0.5
+        rating -= 22 * aim_cost + 10 * thrust_cost
+        if deploying:
+            rating += 5 * hits
+        if np.any(viable):
+            idx = int(np.argmax(np.where(viable, rating, -np.inf)))
+        else:
+            # A mine is already live: choose the least-bad forecast rather than
+            # continue blindly. Neither collision avoidance nor survival is guaranteed.
+            self.mine_emergency_replans += 1
+            # Balance actual predicted collision penetration and blast penetration.
+            emergency = 3 * np.minimum(blast - 170, 0) + 4 * np.minimum(clear, 0)
+            emergency += 0.05 * np.minimum(blast, 300) + 0.1 * np.minimum(clear, 50)
+            idx = int(np.argmax(emergency))
+        return plans[idx], centers[idx].copy(), float(blast[idx]), float(clear[idx]), int(hits[idx])
+
+    def mine_actions(self, ship_state, game_state, thrust, turn_rate):
+        """Fuzzy decision to deploy; require a viable planned path first."""
+        dt = game_state['delta_time']
+        if (not self.enable_mines or not ship_state['can_deploy_mine']
+                or ship_state['is_respawning']
+                or game_state['time_limit'] - game_state['time'] < 3.0 + 2 * dt):
+            return False
+        self.mine_checks += 1
+        # Recheck deployment opportunities at 10 Hz rather than all 30 frames/s.
+        frame = game_state['frame']
+        if frame % max(1, round(0.1 / dt)):
+            return False
+        steps = math.ceil(3.0 / dt - 1e-9) + 1
+        choice = self._mine_plan_choice(ship_state, game_state, thrust, turn_rate, steps)
+        if choice is None:
+            return False
+        plan, center, blast, clear, hits = choice
+        self.mine_sim.input['mine_hits'] = min(hits, 10)
+        self.mine_sim.input['escape_dist'] = min(blast, 700)
+        self.mine_sim.input['path_clear'] = min(max(clear, 0), 100)
+        self.mine_sim.compute()
+        desire = self.mine_sim.output['mine_desire']
+        if desire <= 0.5:
+            self.mine_rejected_fuzzy += 1
+            return False
+        self.mine_plan = plan
+        self.mine_position = center
+        self.mine_escape_until = frame + steps
+        self.mine_drop_frame = frame
+        self.mine_requests += 1
+        if self.debug_mines:
+            print(f"Mine requested at {game_state['time']:.2f}s: hits={hits}, "
+                  f"blast clearance={blast:.1f}, path clearance={clear:.1f}, desire={desire:.3f}")
+        return True
+
+    def _active_mine_actions(self, ship_state, game_state, thrust, turn_rate, fire, drop):
+        """Replan from real game state every ~0.1 seconds; never disable firing."""
+        frame = game_state['frame']
+        dt = game_state['delta_time']
+        if not drop and frame == self.mine_drop_frame + 1:
+            # Confirm the actual mine position using the engine's reported state.
+            mines = list(game_state['mines'])
+            if mines:
+                actual = min(mines, key=lambda m: np.linalg.norm(np.asarray(m['position']) - self.mine_position))
+                if np.linalg.norm(np.asarray(actual['position']) - self.mine_position) < 12:
+                    self.mine_position = np.asarray(actual['position'], dtype=float)
+                    self.mine_escape_until = frame + math.ceil(actual['remaining_time'] / dt - 1e-9)
+        steps = self.mine_escape_until - frame
+        if steps <= 0:
+            return thrust, turn_rate, fire, False
+        # Refresh the remaining path frequently, using newly spawned asteroids too.
+        if not drop and (frame == self.mine_drop_frame + 1 or frame % max(1, round(0.1 / dt)) == 0 or len(self.mine_plan) != steps):
+            choice = self._mine_plan_choice(ship_state, game_state, thrust, turn_rate, steps,
+                                            self.mine_position, self.mine_plan)
+            if choice is not None:
+                self.mine_plan = choice[0]
+        if len(self.mine_plan):
+            thrust, turn_rate = map(float, self.mine_plan[0])
+            self.mine_plan = self.mine_plan[1:]
+        if fire:
+            self.mine_fire_frames += 1
+        return thrust, turn_rate, bool(fire), bool(drop)
+
+    def actions(self, ship_state: Dict, game_state: Dict) -> Tuple[float, float, bool, bool]:
         """
         Method processed each time step by this controller.
         """
+        frame = game_state['frame']
+        if frame == 0 or ship_state['is_respawning']:
+            self.mine_escape_until = -1
+            self.mine_plan = np.empty((0, 2))
+        # Continue normal targeting and thrust inference even during mine escape.
+
         # These were the constant actions in the basic demo, just spinning and shooting.
         #thrust = 0 <- How do the values scale with asteroid velocity vector?
         #turn_rate = 90 <- How do the values scale with asteroid velocity vector?
@@ -287,6 +554,11 @@ class ScottDickController(KesslerController):
             if miss < a["radius"] + self.threat_safety:
                 if threat is None or t_close < threat["t"]:
                     threat = dict(aster=a, dist=curr_dist, t=t_close, cx=cx, cy=cy, miss=miss, clear=miss - a["radius"], vx=vx, vy=vy)
+        if target is None:
+            self.eval_frames += 1
+            if self.enable_mines and frame < self.mine_escape_until:
+                return self._active_mine_actions(ship_state, game_state, 0.0, 0.0, False, False)
+            return 0.0, 0.0, False, False
         # target is now the nearest asteroid object. 
         # Calculate intercept time given ship & asteroid position, asteroid velocity vector, bullet speed (not direction).
         # Based on Law of Cosines calculation, see notes.
@@ -406,9 +678,13 @@ class ScottDickController(KesslerController):
         thrust_sim.compute()
         thrust = thrust_sim.output['ship_thrust']
 
-        drop_mine = False
-        
-        self.eval_frames +=1
+        self.eval_frames += 1
+        # Active mines take precedence, but fuzzy firing is always preserved.
+        if self.enable_mines and frame < self.mine_escape_until:
+            return self._active_mine_actions(ship_state, game_state, thrust, turn_rate, fire, False)
+        drop_mine = self.mine_actions(ship_state, game_state, thrust, turn_rate)
+        if drop_mine:
+            return self._active_mine_actions(ship_state, game_state, thrust, turn_rate, fire, True)
         
         #DEBUG
         pass  # print(thrust, bullet_t, shooting_theta, turn_rate, fire)
