@@ -16,15 +16,49 @@ import math
 import numpy as np
 import matplotlib as plt
 
+# parameters explained in definition of GENE_BOUNDS
+DEFAULT_GENOME = [
+    50, 120, 120, 300,
+    30, 150,
+    0.3, 0.7,
+    0.4, 1.5,
+    15, 60,
+    0.3, 0.7,
+    -0.3, 0.3,
+    0.1, 0.2,
+    0.5, 250
+]
 
-
-
+# This is manually entered from the output of GA.
+BEST_GENOME = [47.35496204287006, 110.02642290860545, 121.86854273940207, 301.47837127764626, 34.7265794035354, 
+               135.24323605461652, 0.32440140394076133, 0.6515129140985595, 0.3999628124452199, 1.499431615608769, 
+               15.68174734963656, 70.30219737331458, 0.28216602167341553, 0.741726438936508, -0.33699415925022064, 
+               0.32273897482879593, 0.1191443506215624, 0.3084465477664654, 0.502332251319624, 266.0860567698379]
 class ScottDickController(KesslerController):
-    
-    
-        
-    def __init__(self):
+    def __init__(self, genome=None):
         self.eval_frames = 0 #What is this?
+
+        if genome is None: #
+            genome = BEST_GENOME if BEST_GENOME is not None else DEFAULT_GENOME
+
+        ( # fuzzy parameters loaded
+            near_start, near_end, far_start, far_end,
+            speed_a, speed_b,
+            prox_a, prox_b,
+            time_a, time_b,
+            clear_a, clear_b,
+            level_a, level_b,
+            facing_a, facing_b,
+            small_time, medium_time,
+            dodge_blend, respawn_distance
+        ) = genome
+
+        near_start, near_end, far_start, far_end = sorted([near_start, near_end, far_start, far_end])
+        self.threat_horizon = 3.0
+        self.threat_safety = 150
+        self.dodge_activation = 5
+        self.dodge_blend = dodge_blend
+        self.respawn_distance = respawn_distance
 
         # self.targeting_control is the targeting rulebase, which is static in this controller.      
         # Declare variables
@@ -35,9 +69,9 @@ class ScottDickController(KesslerController):
         
         #Declare fuzzy sets for bullet_time (how long it takes for the bullet to reach the intercept point)
         # Widened from 0.05/0.1 to 0.1/0.2 so 'S' (fire regardless of aim) covers asteroids up to ~80 m away
-        bullet_time['S'] = fuzz.trimf(bullet_time.universe,[0,0,0.1])
-        bullet_time['M'] = fuzz.trimf(bullet_time.universe, [0,0.1,0.2])
-        bullet_time['L'] = fuzz.smf(bullet_time.universe,0.0,0.2)
+        bullet_time['S'] = fuzz.trimf(bullet_time.universe,[0,0,small_time])
+        bullet_time['M'] = fuzz.trimf(bullet_time.universe, [0,small_time,medium_time])
+        bullet_time['L'] = fuzz.smf(bullet_time.universe,0.0,medium_time)
         
         # Declare fuzzy sets for theta_delta (degrees of turn needed to reach the calculated firing angle)
         # Hard-coded for a game step of 1/30 seconds
@@ -124,27 +158,59 @@ class ScottDickController(KesslerController):
         self.targeting_control.addrule(rule20)
         self.targeting_control.addrule(rule21)
 
-        # ===== Thrust fuzzy system =====
-        # (1) Declare variables
-        #     inputs : distance to nearest asteroid (0-1300),
-        #              facing = is that asteroid in front (+1) or behind (-1) the ship
-        #     output : thrust (-300 to 300)
+        # Threat fuzzy system is a first stage FIS
+        t_close = ctrl.Antecedent(np.arange(0, 3.01, 0.05), 't_close')
+        clearance = ctrl.Antecedent(np.arange(0, 151, 1), 'clearance')
+        threat_level = ctrl.Consequent(np.arange(0, 1.01, 0.01), 'threat_level')
+
+        t_close['soon'] = fuzz.zmf(t_close.universe, time_a, time_b)
+        t_close['late'] = fuzz.smf(t_close.universe, time_a, time_b)
+        clearance['tight'] = fuzz.zmf(clearance.universe, clear_a, clear_b)
+        clearance['wide'] = fuzz.smf(clearance.universe, clear_a, clear_b)
+        threat_level['low'] = fuzz.zmf(threat_level.universe, level_a, level_b)
+        threat_level['high'] = fuzz.smf(threat_level.universe, level_a, level_b)
+
+        threat_rule1 = ctrl.Rule(t_close['soon'] & clearance['tight'], threat_level['high'])
+        threat_rule2 = ctrl.Rule(t_close['soon'] & clearance['wide'], threat_level['low'])
+        threat_rule3 = ctrl.Rule(t_close['late'], threat_level['low'])
+        self.threat_control = ctrl.ControlSystem([threat_rule1, threat_rule2, threat_rule3])
+
+        # Position fuzzy system is another first stage FIS
         asteroid_dist = ctrl.Antecedent(np.arange(0, 1301, 1), 'asteroid_dist')
+        closing_speed = ctrl.Antecedent(np.arange(0, 401, 1), 'closing_speed')
+        proximity_level = ctrl.Consequent(np.arange(0, 1.01, 0.01), 'proximity_level')
+
+        asteroid_dist['near'] = fuzz.zmf(asteroid_dist.universe, near_start, near_end)
+        asteroid_dist['medium'] = fuzz.trimf(asteroid_dist.universe, [near_start, (near_start + far_start) / 2, far_end])
+        asteroid_dist['far'] = fuzz.smf(asteroid_dist.universe, far_start, far_end)
+
+        closing_speed['slow'] = fuzz.zmf(closing_speed.universe, speed_a, speed_b)
+        closing_speed['fast'] = fuzz.smf(closing_speed.universe, speed_a, speed_b)
+        proximity_level['low'] = fuzz.zmf(proximity_level.universe, prox_a, prox_b)
+        proximity_level['high'] = fuzz.smf(proximity_level.universe, prox_a, prox_b)
+
+        prox_rule1 = ctrl.Rule(asteroid_dist['near'], proximity_level['high'])
+        prox_rule2 = ctrl.Rule(asteroid_dist['medium'] & closing_speed['fast'], proximity_level['high'])
+        prox_rule3 = ctrl.Rule(asteroid_dist['medium'] & closing_speed['slow'], proximity_level['low'])
+        prox_rule4 = ctrl.Rule(asteroid_dist['far'], proximity_level['low'])
+        self.position_control = ctrl.ControlSystem([prox_rule1, prox_rule2, prox_rule3, prox_rule4])
+
+        # Second stage FIS
+        thrust_threat = ctrl.Antecedent(np.arange(0, 1.01, 0.01), 'threat_level')
+        thrust_prox = ctrl.Antecedent(np.arange(0, 1.01, 0.01), 'proximity_level')
         facing = ctrl.Antecedent(np.arange(-1, 1.01, 0.01), 'facing')
         ship_thrust = ctrl.Consequent(np.arange(-300, 301, 1), 'ship_thrust')
 
-        # (2) Fuzzy sets for distance:
-        #     near   = fully near below 50, not near beyond 120
-        #     medium = peaks at 120, fades out at 50 and 300
-        #     far    = starts at 120, fully far beyond 300
-        asteroid_dist['near'] = fuzz.zmf(asteroid_dist.universe, 50, 120)
-        asteroid_dist['medium'] = fuzz.trimf(asteroid_dist.universe, [50, 120, 300])
-        asteroid_dist['far'] = fuzz.smf(asteroid_dist.universe, 120, 300)
+        # (2) Fuzzy sets. The level inputs reuse the first-stage output breakpoints.
+        thrust_threat['low'] = fuzz.zmf(thrust_threat.universe, level_a, level_b)
+        thrust_threat['high'] = fuzz.smf(thrust_threat.universe, level_a, level_b)
+        thrust_prox['low'] = fuzz.zmf(thrust_prox.universe, prox_a, prox_b)
+        thrust_prox['high'] = fuzz.smf(thrust_prox.universe, prox_a, prox_b)
 
         # Fuzzy sets for facing: 'behind' when negative, 'in_front' when positive,
-        # blending smoothly between -0.3 and 0.3
-        facing['behind'] = fuzz.zmf(facing.universe, -0.3, 0.3)
-        facing['in_front'] = fuzz.smf(facing.universe, -0.3, 0.3)
+        # blending smoothly between facing_a and facing_b
+        facing['behind'] = fuzz.zmf(facing.universe, facing_a, facing_b)
+        facing['in_front'] = fuzz.smf(facing.universe, facing_a, facing_b)
 
         # Fuzzy sets for thrust: 'stop' stays below the ship's drag (80),
         # so the ship slows down and holds position
@@ -153,20 +219,20 @@ class ScottDickController(KesslerController):
         ship_thrust['forward'] = fuzz.trimf(ship_thrust.universe, [0, 300, 300])
 
         # (3) Rules:
-        #     near and in front -> back away
-        #     near and behind   -> move forward (away from it)
-        #     medium            -> hold position
-        #     far               -> hold position (charging toward far asteroids built up too much speed to stop)
-        thrust_rule1 = ctrl.Rule(asteroid_dist['near'] & facing['in_front'], ship_thrust['back'])
-        thrust_rule2 = ctrl.Rule(asteroid_dist['near'] & facing['behind'], ship_thrust['forward'])
-        thrust_rule3 = ctrl.Rule(asteroid_dist['medium'], ship_thrust['stop'])
-        thrust_rule4 = ctrl.Rule(asteroid_dist['far'], ship_thrust['stop'])
+        #     threatened or close, danger in front -> back away
+        #     threatened or close, danger behind   -> move forward (away from it)
+        #     low threat and low proximity         -> hold position
+        thrust_rule1 = ctrl.Rule((thrust_threat['high'] | thrust_prox['high']) & facing['in_front'], ship_thrust['back'])
+        thrust_rule2 = ctrl.Rule((thrust_threat['high'] | thrust_prox['high']) & facing['behind'], ship_thrust['forward'])
+        thrust_rule3 = ctrl.Rule(thrust_threat['low'] & thrust_prox['low'], ship_thrust['stop'])
 
         # (4) Put the rules into a control system
-        self.thrust_control = ctrl.ControlSystem([thrust_rule1, thrust_rule2, thrust_rule3, thrust_rule4])
+        self.thrust_control = ctrl.ControlSystem([thrust_rule1, thrust_rule2, thrust_rule3])
 
         # Build the simulations once and reuse them every frame (much faster)
         self.shooting_sim = ctrl.ControlSystemSimulation(self.targeting_control)
+        self.threat_sim = ctrl.ControlSystemSimulation(self.threat_control)
+        self.position_sim = ctrl.ControlSystemSimulation(self.position_control)
         self.thrust_sim = ctrl.ControlSystemSimulation(self.thrust_control)
 
         
@@ -213,14 +279,14 @@ class ScottDickController(KesslerController):
                 continue
             # Time until the asteroid is closest to the ship, and how close it gets
             t_close = -(rx*vx + ry*vy) / v2
-            if t_close <= 0 or t_close > 1.5:
+            if t_close <= 0 or t_close > self.threat_horizon:
                 continue
             cx = rx + vx*t_close
             cy = ry + vy*t_close
             miss = math.sqrt(cx**2 + cy**2)
-            if miss < a["radius"] + 20 + 15:
+            if miss < a["radius"] + self.threat_safety:
                 if threat is None or t_close < threat["t"]:
-                    threat = dict(aster=a, dist=curr_dist, t=t_close, cx=cx, cy=cy, miss=miss, vx=vx, vy=vy)
+                    threat = dict(aster=a, dist=curr_dist, t=t_close, cx=cx, cy=cy, miss=miss, clear=miss - a["radius"], vx=vx, vy=vy)
         # target is now the nearest asteroid object. 
         # Calculate intercept time given ship & asteroid position, asteroid velocity vector, bullet speed (not direction).
         # Based on Law of Cosines calculation, see notes.
@@ -293,7 +359,7 @@ class ScottDickController(KesslerController):
         
         # Firing cancels respawn invulnerability, so hold fire while respawning,
         # unless no asteroid is within 250 m (then waiting just wastes time)
-        if ship_state["is_respawning"] and target["dist"] < 250:
+        if ship_state["is_respawning"] and target["dist"] < self.respawn_distance:
             fire = False
                
         # And return your three outputs to the game simulation. Controller algorithm complete.
@@ -303,26 +369,39 @@ class ScottDickController(KesslerController):
         to_ast_x = (target["aster"]["position"][0] - ship_pos_x) / dist
         to_ast_y = (target["aster"]["position"][1] - ship_pos_y) / dist
         thrust_dist = target["dist"]
+        closing_value = -((target["aster"]["velocity"][0] - ship_vx) * to_ast_x
+                          + (target["aster"]["velocity"][1] - ship_vy) * to_ast_y)
         if threat is not None:
             # Danger direction: where the asteroid will be at closest approach
             # (moving away from it dodges sideways), blended with its current direction
             td = max(threat["dist"], 1e-6)
-            if threat["miss"] > 5:
+            if threat["miss"] > self.dodge_activation:
                 dx, dy = threat["cx"]/threat["miss"], threat["cy"]/threat["miss"]
             else:
                 # Head-on: dodge to one side, perpendicular to its path
                 vs = math.sqrt(threat["vx"]**2 + threat["vy"]**2)
                 dx, dy = -threat["vy"]/vs, threat["vx"]/vs
-            dx += 0.5 * (threat["aster"]["position"][0] - ship_pos_x) / td
-            dy += 0.5 * (threat["aster"]["position"][1] - ship_pos_y) / td
+            dx += self.dodge_blend * (threat["aster"]["position"][0] - ship_pos_x) / td
+            dy += self.dodge_blend * (threat["aster"]["position"][1] - ship_pos_y) / td
             n = max(math.sqrt(dx**2 + dy**2), 1e-6)
             to_ast_x, to_ast_y = dx/n, dy/n
-            # Treat a soon-arriving asteroid as "near" even if it is still far away
-            thrust_dist = min(thrust_dist, threat["t"] * 250)
         facing_value = math.cos(heading) * to_ast_x + math.sin(heading) * to_ast_y
 
+        # First stage FIS
+        threat_sim = self.threat_sim
+        threat_sim.input['t_close'] = threat["t"] if threat is not None else 3.0
+        threat_sim.input['clearance'] = min(max(threat["clear"], 0), 150) if threat is not None else 150
+        threat_sim.compute()
+
+        position_sim = self.position_sim
+        position_sim.input['asteroid_dist'] = min(thrust_dist, 1300)
+        position_sim.input['closing_speed'] = min(max(closing_value, 0), 400)
+        position_sim.compute()
+
+        # Second stage computation
         thrust_sim = self.thrust_sim
-        thrust_sim.input['asteroid_dist'] = thrust_dist
+        thrust_sim.input['threat_level'] = threat_sim.output['threat_level']
+        thrust_sim.input['proximity_level'] = position_sim.output['proximity_level']
         thrust_sim.input['facing'] = facing_value
         thrust_sim.compute()
         thrust = thrust_sim.output['ship_thrust']
