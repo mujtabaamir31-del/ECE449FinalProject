@@ -1,15 +1,9 @@
 # ECE 449 Intelligent Systems Engineering, Fall 2026 - Group 20 Project
 # Members: Sai Raghava Chowdary Mallampalli, Yifei Wang Jr, Mujtaba Amir
-# Genetic fuzzy tree controller for the Kessler Game (v2.4.0).
-# Built on Dr. Scott Dick's demonstration controller (targeting FIS + intercept math).
-#
-# Fuzzy tree:
-#   targeting FIS            -> turn_rate, fire
-#   threat FIS, position FIS -> thrust FIS (2nd stage) -> thrust
-#   threat level             -> mine FIS -> drop_mine
-#   escape-turn FIS          -> turn_rate while fleeing a mine
-# The membership-function parameters in the genome are tuned by the genetic algorithm
-# at the bottom of this file:  python group20_controller.py ga
+# Kessler game controller (v2.4.0), started from Dr. Dick's example controller.
+# Targeting FIS gives turn_rate and fire. Threat and position FIS feed the thrust FIS.
+# Mine FIS decides drop_mine, escape FIS turns the ship away from a mine.
+# GA code is at the bottom of the file (python group20_controller.py ga)
 
 from kesslergame import KesslerController # In Eclipse, the name of the library is kesslergame, not src.kesslergame
 from typing import Dict, Tuple
@@ -33,11 +27,7 @@ DEFAULT_GENOME = [
     2, 4
 ]
 
-# Genes 0-19: evolved by run_ga() below (see best_genome.json).
-# Genes 20-23 (mine FIS) were added later and are hand-tuned.
-# On 32 test games vs test_controller: evolved 7142 hits / 63 deaths, hand-tuned DEFAULT 6134 / 71.
-# Mine genes loosened from (150, 230, 3, 5) so mines are used in most games:
-# 49 mines in 32 games (was 14), still 32/32 wins (6369 hits vs 957).
+# first 20 genes from the GA run, last 4 (mines) tuned by hand
 BEST_GENOME = [47.35496204287006, 110.02642290860545, 121.86854273940207, 301.47837127764626, 34.7265794035354, 
                135.24323605461652, 0.32440140394076133, 0.6515129140985595, 0.3999628124452199, 1.499431615608769, 
                15.68174734963656, 70.30219737331458, 0.28216602167341553, 0.741726438936508, -0.33699415925022064, 
@@ -48,12 +38,12 @@ class Group20Controller(KesslerController):
         self.enable_mines = enable_mines
         self.debug_mines = debug_mines
         self.mine_requests = 0
-        self.eval_frames = 0  # frames processed (for timing)
+        self.eval_frames = 0
 
-        if genome is None: #
+        if genome is None:
             genome = BEST_GENOME if BEST_GENOME is not None else DEFAULT_GENOME
 
-        ( # fuzzy parameters loaded
+        (
             near_start, near_end, far_start, far_end,
             speed_a, speed_b,
             prox_a, prox_b,
@@ -70,8 +60,8 @@ class Group20Controller(KesslerController):
         near_start, near_end, far_start, far_end = sorted([near_start, near_end, far_start, far_end])
         gap_a, gap_b = sorted([gap_a, gap_b])
         mine_hits_a, mine_hits_b = sorted([mine_hits_a, mine_hits_b])
-        self.threat_horizon = 1.5   # only asteroids arriving within 1.5 s are threats
-        self.threat_safety = 35     # ...and passing within 35 m of the ship's edge (+radius)
+        self.threat_horizon = 1.5   # seconds
+        self.threat_safety = 35     # m
         self.dodge_activation = 5
         self.dodge_blend = dodge_blend
         self.respawn_distance = respawn_distance
@@ -79,12 +69,11 @@ class Group20Controller(KesslerController):
         # self.targeting_control is the targeting rulebase, which is static in this controller.      
         # Declare variables
         bullet_time = ctrl.Antecedent(np.arange(0,1.0,0.002), 'bullet_time')
-        theta_delta = ctrl.Antecedent(np.arange(-1*math.pi/30,math.pi/30,0.002), 'theta_delta') # Radians due to Python; step was 0.1 (only 3 points), now 0.002 for finer aim
+        theta_delta = ctrl.Antecedent(np.arange(-1*math.pi/30,math.pi/30,0.002), 'theta_delta') # Radians due to Python
         ship_turn = ctrl.Consequent(np.arange(-180,180,1), 'ship_turn') # Degrees due to Kessler
         ship_fire = ctrl.Consequent(np.arange(-1,1,0.1), 'ship_fire')
         
         #Declare fuzzy sets for bullet_time (how long it takes for the bullet to reach the intercept point)
-        # Widened from 0.05/0.1 to 0.1/0.2 so 'S' (fire regardless of aim) covers asteroids up to ~80 m away
         bullet_time['S'] = fuzz.trimf(bullet_time.universe,[0,0,small_time])
         bullet_time['M'] = fuzz.trimf(bullet_time.universe, [0,small_time,medium_time])
         bullet_time['L'] = fuzz.smf(bullet_time.universe,0.0,medium_time)
@@ -115,8 +104,7 @@ class Group20Controller(KesslerController):
         ship_fire['Y'] = fuzz.trimf(ship_fire.universe, [0.0,1,1]) 
                 
         #Declare each fuzzy rule
-        # Fire while turning too: only far (L) + large aim error (NL/PL) holds fire.
-        # Tested on 8 seeds: hits 1103 -> 1576, deaths 20 -> 16.
+        # changed most rules to fire Y, it hits a lot more this way
         rule1 = ctrl.Rule(bullet_time['L'] & theta_delta['NL'], (ship_turn['NL'], ship_fire['N']))
         rule2 = ctrl.Rule(bullet_time['L'] & theta_delta['NM'], (ship_turn['NM'], ship_fire['Y']))
         rule3 = ctrl.Rule(bullet_time['L'] & theta_delta['NS'], (ship_turn['NS'], ship_fire['Y']))
@@ -174,7 +162,7 @@ class Group20Controller(KesslerController):
         self.targeting_control.addrule(rule20)
         self.targeting_control.addrule(rule21)
 
-        # Threat fuzzy system is a first stage FIS
+        # threat FIS (first stage)
         t_close = ctrl.Antecedent(np.arange(0, 3.01, 0.05), 't_close')
         clearance = ctrl.Antecedent(np.arange(0, 151, 1), 'clearance')
         threat_level = ctrl.Consequent(np.arange(0, 1.01, 0.01), 'threat_level')
@@ -191,7 +179,7 @@ class Group20Controller(KesslerController):
         threat_rule3 = ctrl.Rule(t_close['late'], threat_level['low'])
         self.threat_control = ctrl.ControlSystem([threat_rule1, threat_rule2, threat_rule3])
 
-        # Position fuzzy system is another first stage FIS
+        # position FIS (first stage)
         asteroid_dist = ctrl.Antecedent(np.arange(0, 1301, 1), 'asteroid_dist')
         closing_speed = ctrl.Antecedent(np.arange(0, 401, 1), 'closing_speed')
         proximity_level = ctrl.Consequent(np.arange(0, 1.01, 0.01), 'proximity_level')
@@ -211,51 +199,43 @@ class Group20Controller(KesslerController):
         prox_rule4 = ctrl.Rule(asteroid_dist['far'], proximity_level['low'])
         self.position_control = ctrl.ControlSystem([prox_rule1, prox_rule2, prox_rule3, prox_rule4])
 
-        # Second stage FIS
+        # thrust FIS (second stage)
         thrust_threat = ctrl.Antecedent(np.arange(0, 1.01, 0.01), 'threat_level')
         thrust_prox = ctrl.Antecedent(np.arange(0, 1.01, 0.01), 'proximity_level')
         facing = ctrl.Antecedent(np.arange(-1, 1.01, 0.01), 'facing')
         ship_thrust = ctrl.Consequent(np.arange(-300, 301, 1), 'ship_thrust')
 
-        # (2) Fuzzy sets. The level inputs reuse the first-stage output breakpoints.
         thrust_threat['low'] = fuzz.zmf(thrust_threat.universe, level_a, level_b)
         thrust_threat['high'] = fuzz.smf(thrust_threat.universe, level_a, level_b)
         thrust_prox['low'] = fuzz.zmf(thrust_prox.universe, prox_a, prox_b)
         thrust_prox['high'] = fuzz.smf(thrust_prox.universe, prox_a, prox_b)
 
-        # Fuzzy sets for facing: 'behind' when negative, 'in_front' when positive,
-        # blending smoothly between facing_a and facing_b
+        # facing: 1 = asteroid in front of ship, -1 = behind
         facing['behind'] = fuzz.zmf(facing.universe, facing_a, facing_b)
         facing['in_front'] = fuzz.smf(facing.universe, facing_a, facing_b)
 
-        # Fuzzy sets for thrust: 'stop' stays below the ship's drag (80),
-        # so the ship slows down and holds position
+        # stop is under the drag (80) so the ship slows down
         ship_thrust['back'] = fuzz.trimf(ship_thrust.universe, [-300, -300, 0])
         ship_thrust['stop'] = fuzz.trimf(ship_thrust.universe, [-50, 0, 50])
         ship_thrust['forward'] = fuzz.trimf(ship_thrust.universe, [0, 300, 300])
 
-        # (3) Rules:
-        #     threatened or close, danger in front -> back away
-        #     threatened or close, danger behind   -> move forward (away from it)
-        #     low threat and low proximity         -> hold position
+        # danger in front: go back, danger behind: go forward, no danger: stay
         thrust_rule1 = ctrl.Rule((thrust_threat['high'] | thrust_prox['high']) & facing['in_front'], ship_thrust['back'])
         thrust_rule2 = ctrl.Rule((thrust_threat['high'] | thrust_prox['high']) & facing['behind'], ship_thrust['forward'])
         thrust_rule3 = ctrl.Rule(thrust_threat['low'] & thrust_prox['low'], ship_thrust['stop'])
 
-        # (4) Put the rules into a control system
         self.thrust_control = ctrl.ControlSystem([thrust_rule1, thrust_rule2, thrust_rule3])
 
-        # Build the simulations once and reuse them every frame (much faster)
+        # make the sims once here, making them every frame was slow
         self.shooting_sim = ctrl.ControlSystemSimulation(self.targeting_control)
         self.threat_sim = ctrl.ControlSystemSimulation(self.threat_control)
         self.position_sim = ctrl.ControlSystemSimulation(self.position_control)
         self.thrust_sim = ctrl.ControlSystemSimulation(self.thrust_control)
 
-        # Mine FIS (separate branch of the fuzzy tree):
-        #   inputs : mine_hits   = asteroids predicted inside the blast when it goes off (3 s)
-        #            nearest_gap = free space between the ship and the closest asteroid
-        #            threat_level = output of the first-stage threat FIS (links the tree)
-        #   output : mine_desire (> 0 -> drop a mine)
+        # mine FIS
+        # mine_hits = how many asteroids will be in the blast after 3 s
+        # nearest_gap = space to the closest asteroid
+        # threat_level = output from the threat FIS
         mine_hits = ctrl.Antecedent(np.arange(0, 11, 1), 'mine_hits')
         nearest_gap = ctrl.Antecedent(np.arange(0, 301, 1), 'nearest_gap')
         mine_threat = ctrl.Antecedent(np.arange(0, 1.01, 0.01), 'threat_level')
@@ -269,21 +249,15 @@ class Group20Controller(KesslerController):
         mine_desire['N'] = fuzz.trimf(mine_desire.universe, [-1, -1, 0])
         mine_desire['Y'] = fuzz.trimf(mine_desire.universe, [0, 1, 1])
         self.mine_control = ctrl.ControlSystem([
-            # Worth it, room to escape, nothing about to hit us -> drop
             ctrl.Rule(mine_hits['many'] & nearest_gap['roomy'] & mine_threat['low'], mine_desire['Y']),
-            # Too few asteroids to blow up -> don't waste a mine
             ctrl.Rule(mine_hits['few'], mine_desire['N']),
-            # An asteroid is right next to us -> escaping the blast is too risky
             ctrl.Rule(nearest_gap['crowded'], mine_desire['N']),
-            # An asteroid is on a collision course -> deal with that first
             ctrl.Rule(mine_threat['high'], mine_desire['N']),
         ])
         self.mine_sim = ctrl.ControlSystemSimulation(self.mine_control)
 
-        # Escape-turn FIS: while fleeing a mine, line the ship's nose or tail up
-        # with the escape direction (thrust only pushes along the heading).
-        #   input : escape_err = angle from heading to the escape axis, folded to [-90, 90] deg
-        #   output: escape_turn (deg/s)
+        # escape FIS: turn so the nose or tail points away from the mine
+        # (thrust only works along the heading)
         escape_err = ctrl.Antecedent(np.arange(-90, 91, 1), 'escape_err')
         escape_turn = ctrl.Consequent(np.arange(-180, 181, 1), 'escape_turn')
         escape_err['neg'] = fuzz.trimf(escape_err.universe, [-90, -90, 0])
@@ -300,19 +274,18 @@ class Group20Controller(KesslerController):
         self.escape_sim = ctrl.ControlSystemSimulation(self.escape_control)
 
     def mine_decision(self, ship_state, game_state, threat_level):
-        """Fuzzy decision whether to drop a mine at the ship's current position."""
         if (not self.enable_mines or not ship_state['can_deploy_mine']
                 or ship_state['is_respawning'] or len(game_state['mines']) > 0
                 or game_state['time_limit'] - game_state['time'] < 3.5):
             return False
         width, height = game_state['map_size']
         sx, sy = ship_state['position']
-        fuse = 3.0        # mines explode 3 s after being dropped
-        blast = 150.0     # blast radius
+        fuse = 3.0
+        blast = 150.0
         hits = 0
         gap = 300.0
         for a in game_state['asteroids']:
-            # Where will this asteroid be when the mine explodes? (map wraps around)
+            # asteroid position when the mine goes off
             fx = (a['position'][0] + a['velocity'][0] * fuse) % width
             fy = (a['position'][1] + a['velocity'][1] * fuse) % height
             if math.hypot(fx - sx, fy - sy) < blast + a['radius'] - 10:
@@ -347,15 +320,12 @@ class Group20Controller(KesslerController):
         # Ship position for this time increment is updated after the the thrust was applied.
         
 
-        # My demonstration controller does not move the ship, only rotates it to shoot the nearest asteroid.
-        # Goal: demonstrate processing of game state, fuzzy controller, intercept computation 
         # Intercept-point calculation derived from the Law of Cosines, see notes for details and citation.
 
         # Find the closest asteroid (disregards asteroid velocity)
         ship_pos_x = ship_state["position"][0]     # See src/kesslergame/ship.py in the KesslerGame Github
         ship_pos_y = ship_state["position"][1]       
-        # Also find the "threat": the asteroid on a collision course that arrives soonest
-        # (used for dodging; aiming still uses the nearest asteroid)
+        # also find the asteroid that will hit us first (for dodging)
         ship_vx, ship_vy = ship_state["velocity"]
         target = None
         threat = None
@@ -365,13 +335,13 @@ class Group20Controller(KesslerController):
             curr_dist = math.sqrt(rx**2 + ry**2)
             if target is None or curr_dist < target["dist"]:
                 target = dict(aster=a, dist=curr_dist)
-            # Relative velocity of the asteroid as seen from the ship
+            # relative velocity
             vx = a["velocity"][0] - ship_vx
             vy = a["velocity"][1] - ship_vy
             v2 = vx**2 + vy**2
             if v2 < 1e-6:
                 continue
-            # Time until the asteroid is closest to the ship, and how close it gets
+            # time of closest approach and miss distance
             t_close = -(rx*vx + ry*vy) / v2
             if t_close <= 0 or t_close > self.threat_horizon:
                 continue
@@ -454,13 +424,10 @@ class Group20Controller(KesslerController):
         else:
             fire = False
         
-        # Firing cancels respawn invulnerability, so hold fire while respawning,
-        # unless no asteroid is within 250 m (then waiting just wastes time)
+        # shooting ends respawn invincibility, so dont shoot if an asteroid is close
         if ship_state["is_respawning"] and target["dist"] < self.respawn_distance:
             fire = False
                
-        # And return your three outputs to the game simulation. Controller algorithm complete.
-        # Is the nearest asteroid in front of the ship (+1) or behind it (-1)?
         heading = math.radians(ship_state["heading"])
         dist = max(target["dist"], 1e-6)
         to_ast_x = (target["aster"]["position"][0] - ship_pos_x) / dist
@@ -469,21 +436,19 @@ class Group20Controller(KesslerController):
         closing_value = -((target["aster"]["velocity"][0] - ship_vx) * to_ast_x
                           + (target["aster"]["velocity"][1] - ship_vy) * to_ast_y)
         if threat is not None:
-            # Danger direction: where the asteroid will be at closest approach
-            # (moving away from it dodges sideways), blended with its current direction
+            # danger direction = closest approach point mixed with where it is now
             td = max(threat["dist"], 1e-6)
             if threat["miss"] > self.dodge_activation:
                 dx, dy = threat["cx"]/threat["miss"], threat["cy"]/threat["miss"]
             else:
-                # Head-on: dodge to one side, perpendicular to its path
+                # head on, dodge sideways
                 vs = math.sqrt(threat["vx"]**2 + threat["vy"]**2)
                 dx, dy = -threat["vy"]/vs, threat["vx"]/vs
             dx += self.dodge_blend * (threat["aster"]["position"][0] - ship_pos_x) / td
             dy += self.dodge_blend * (threat["aster"]["position"][1] - ship_pos_y) / td
             n = max(math.sqrt(dx**2 + dy**2), 1e-6)
             to_ast_x, to_ast_y = dx/n, dy/n
-        # Live mines (ours or the enemy's) are dangers too: the blast reaches
-        # 150 m + ship radius. Pick the one that explodes soonest.
+        # mines are dangerous too, take the one that explodes first
         mine = None
         for m in game_state["mines"]:
             mdx = m["position"][0] - ship_pos_x
@@ -492,7 +457,7 @@ class Group20Controller(KesslerController):
             if md < 150 + 20 + 60 and (mine is None or m["remaining_time"] < mine["t"]):
                 mine = dict(t=m["remaining_time"], d=md, dx=mdx, dy=mdy)
 
-        # First stage FIS: how threatening is the asteroid on a collision course?
+        # threat FIS for the asteroid
         threat_sim = self.threat_sim
         threat_sim.input['t_close'] = min(threat["t"], 3.0) if threat is not None else 3.0
         threat_sim.input['clearance'] = min(max(threat["clear"], 0), 150) if threat is not None else 150
@@ -501,9 +466,7 @@ class Group20Controller(KesslerController):
         threat_level = asteroid_threat
         fleeing_mine = False
 
-        # Same threat FIS for the mine (time until it explodes, distance to the
-        # blast edge). The ship follows whichever danger is bigger, so the
-        # same fuzzy thrust rules carry it out of the blast without ignoring asteroids.
+        # same threat FIS for the mine, then run from whichever is worse
         if mine is not None:
             threat_sim.input['t_close'] = min(mine["t"], 3.0)
             threat_sim.input['clearance'] = min(max(mine["d"] - 170, 0), 150)
@@ -515,9 +478,9 @@ class Group20Controller(KesslerController):
                 if mine["d"] > 1:
                     to_ast_x, to_ast_y = mine["dx"] / mine["d"], mine["dy"] / mine["d"]
                 else:
-                    # Standing on the mine: treat it as behind us, so we move forward
+                    # on top of the mine, just go forward
                     to_ast_x, to_ast_y = -math.cos(heading), -math.sin(heading)
-                thrust_dist = max(mine["d"] - 120, 0)   # "near" until well outside the blast
+                thrust_dist = max(mine["d"] - 120, 0)
                 closing_value = 0.0
         facing_value = math.cos(heading) * to_ast_x + math.sin(heading) * to_ast_y
 
@@ -526,7 +489,7 @@ class Group20Controller(KesslerController):
         position_sim.input['closing_speed'] = min(max(closing_value, 0), 400)
         position_sim.compute()
 
-        # Second stage computation
+        # thrust FIS
         thrust_sim = self.thrust_sim
         thrust_sim.input['threat_level'] = threat_level
         thrust_sim.input['proximity_level'] = position_sim.output['proximity_level']
@@ -534,12 +497,12 @@ class Group20Controller(KesslerController):
         thrust_sim.compute()
         thrust = thrust_sim.output['ship_thrust']
 
-        # While fleeing a mine, steer so the escape direction is straight ahead or behind
+        # turn away from the mine
         if fleeing_mine and mine["d"] < 170 + 30:
             away = math.degrees(math.atan2(-to_ast_y, -to_ast_x))
             err = (away - ship_state["heading"] + 180) % 360 - 180
             if err > 90:
-                err -= 180      # closer to point the tail away and reverse
+                err -= 180
             elif err < -90:
                 err += 180
             self.escape_sim.input['escape_err'] = err
@@ -549,30 +512,22 @@ class Group20Controller(KesslerController):
         self.eval_frames += 1
         drop_mine = self.mine_decision(ship_state, game_state, asteroid_threat)
 
-        #DEBUG
-        pass  # print(thrust, bullet_t, shooting_theta, turn_rate, fire)
-        
         return thrust, turn_rate, fire, drop_mine
 
     @property
     def name(self) -> str:
         return "ECE 449 Group 20 Project - Mallampalli, Wang, Amir"
 
-# ======================================================================
-# Genetic algorithm (genetic fuzzy tree optimization)
-#
-# Usage (needs test_controller.py from the Kessler examples in the same folder):
-#   python group20_controller.py ga         # evolve a genome -> best_genome.json
-#   python group20_controller.py validate   # compare BEST_GENOME vs DEFAULT_GENOME
-#
-# Nothing below runs when the game imports this file as a controller.
-# ======================================================================
+# ---------------- Genetic algorithm ----------------
+# needs test_controller.py in the same folder
+# python group20_controller.py ga        -> runs the GA, saves best_genome.json
+# python group20_controller.py validate  -> tests BEST_GENOME vs DEFAULT_GENOME
 
 import random
 import json
 from kesslergame import Scenario, TrainerEnvironment, GraphicsType
 
-# Each gene's minimum and maximum allowed value
+# min and max for each gene
 GENE_BOUNDS = [
     (20, 150),     # 0  Near asteroid threshold
     (70, 250),     # 1  End of near membership
@@ -606,8 +561,8 @@ ELITE_COUNT = 2
 MUTATION_RATE = 0.10
 CROSSOVER_RATE = 0.80
 
-NUM_GAMES = 8              # training games per genome (more games = less overfitting)
-NUM_VALIDATION_GAMES = 16  # unseen games used to check the result
+NUM_GAMES = 8
+NUM_VALIDATION_GAMES = 16
 NUM_ASTEROIDS = 10
 MAP_SIZE = (1000, 800)
 TIME_LIMIT = 60
@@ -622,8 +577,6 @@ GAME_SETTINGS = {
     'frequency': 30
 }
 
-
-# ---------------- fitness evaluation ----------------
 
 def create_scenario(seed):
     random.seed(seed)
@@ -643,9 +596,9 @@ def create_scenario(seed):
     )
 
 
-# Runs one game of our controller (with the given genome) vs test_controller
+# one game, our controller vs test_controller
 def run_one_game(genome, seed):
-    from test_controller import TestController  # imported here so the controller alone needs no extra file
+    from test_controller import TestController
     py_state = random.getstate()
     np_state = np.random.get_state()
     try:
@@ -671,14 +624,14 @@ def run_one_game(genome, seed):
     }
 
 
-# Fitness of a genome = sum over NUM_GAMES training games
+# fitness = sum over all training games
 def evaluate_controller(genome):
     total_fitness = 0
     for game_number in range(NUM_GAMES):
         try:
             results = run_one_game(genome, BASE_SEED + game_number)
         except Exception:
-            return -1e6  # a genome that crashes the game is the worst possible
+            return -1e6
 
         hits = results["candidate_hits"]
         opponent_hits = results["opponent_hits"]
@@ -686,12 +639,12 @@ def evaluate_controller(genome):
         accuracy = results["candidate_accuracy"]
 
         game_fitness = 10 * hits - 15 * deaths + 5 * (hits - opponent_hits)
-        game_fitness += accuracy * 0.1  # break ties using accuracy
+        game_fitness += accuracy * 0.1  # tie breaker
         total_fitness += game_fitness
     return total_fitness
 
 
-# Plays NUM_VALIDATION_GAMES unseen games and returns the totals
+# test on games the GA didnt train on
 def validate(genome):
     total_hits = 0
     total_opponent_hits = 0
@@ -712,13 +665,11 @@ def validate(genome):
     }
 
 
-# ---------------- genetic operators ----------------
-
 def create_individual():
     return [random.uniform(low, high) for low, high in GENE_BOUNDS]
 
 
-# Seeded with the hand-tuned genome and mutations of it, so the GA can only improve on it
+# start with the hand tuned genome and some mutated copies of it
 def create_population():
     population = [DEFAULT_GENOME[:]]
     population += [mutate(DEFAULT_GENOME[:]) for _ in range(POPULATION_SIZE // 2)]
@@ -733,7 +684,7 @@ def tournament_selection(population, fitness_scores, k=3):
     return population[winner][:]
 
 
-# Blend crossover: each child gene is a random weighted mix of the parents' genes
+# blend crossover
 def crossover(parent1, parent2):
     child1 = []
     child2 = []
@@ -746,7 +697,7 @@ def crossover(parent1, parent2):
     return child1, child2
 
 
-# Gaussian mutation, clipped to the gene bounds
+# gaussian mutation
 def mutate(individual):
     for i, (low, high) in enumerate(GENE_BOUNDS):
         if random.random() < MUTATION_RATE:
@@ -755,8 +706,6 @@ def mutate(individual):
     return individual
 
 
-# ---------------- main GA loop ----------------
-
 def run_ga():
     from multiprocessing import Pool
 
@@ -764,7 +713,7 @@ def run_ga():
     best_individual = None
     best_fitness = float("-inf")
 
-    pool = Pool()  # evaluate the population in parallel (one genome per CPU core)
+    pool = Pool()  # run in parallel
 
     for generation in range(GENERATIONS):
         fitness_scores = pool.map(evaluate_controller, population)
@@ -779,7 +728,7 @@ def run_ga():
               f"Best fitness = {generation_best:.2f}, "
               f"Overall best = {best_fitness:.2f}")
 
-        # Elitism: the best genomes survive unchanged, so the best fitness never drops
+        # keep the best ones
         ranked = sorted(zip(population, fitness_scores), key=lambda x: x[1], reverse=True)
         new_population = [individual[:] for individual, score in ranked[:ELITE_COUNT]]
 
@@ -802,7 +751,7 @@ def run_ga():
     hand_result = validate(DEFAULT_GENOME)
     best_result = validate(best_individual)
 
-    # Copy "genes" into BEST_GENOME only if validation_evolved beats validation_hand_tuned
+    # only put it in BEST_GENOME if it beats the hand tuned one
     result = {
         "fitness": best_fitness,
         "genes": best_individual,
