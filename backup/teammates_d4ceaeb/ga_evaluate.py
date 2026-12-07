@@ -4,11 +4,10 @@ import random
 import numpy as np
 from kesslergame import (Scenario, TrainerEnvironment, GraphicsType)
 
-from group20_controller import Group20Controller, DEFAULT_GENOME
+from scott_dick_controller import ScottDickController, DEFAULT_GENOME
 from test_controller import TestController
 
-NUM_GAMES = 8          # training games per genome (more games = less overfitting)
-NUM_VALIDATION_GAMES = 16
+NUM_GAMES = 5
 NUM_ASTEROIDS = 10
 MAP_SIZE = (1000, 800)
 TIME_LIMIT = 60
@@ -48,7 +47,6 @@ def create_scenario(seed):
             }
         ],
         map_size=MAP_SIZE,
-        seed=seed,
         time_limit=TIME_LIMIT,
         ammo_limit_multiplier=0,
         stop_if_no_ammo=False
@@ -66,7 +64,7 @@ def run_one_game(genome, seed):
         score, perf_data = game.run(
             scenario=scenario,
             controllers=[
-                Group20Controller(genome=genome), # our controller
+                ScottDickController(genome=genome), # our controller
                 TestController() # the test controller that constantly rotates and has no thrust
             ]
         )
@@ -114,7 +112,7 @@ def validate(genome):
     total_deaths = 0
     total_accuracy = 0
 
-    for game_number in range(NUM_VALIDATION_GAMES):
+    for game_number in range(NUM_GAMES):
         results = run_one_game(genome, VALIDATION_SEED + game_number)
         total_hits += results["candidate_hits"]
         total_opponent_hits += results["opponent_hits"]
@@ -125,7 +123,7 @@ def validate(genome):
         "candidate_hits": total_hits,
         "opponent_hits": total_opponent_hits,
         "deaths": total_deaths,
-        "mean_accuracy": total_accuracy / NUM_VALIDATION_GAMES,
+        "mean_accuracy": total_accuracy / NUM_GAMES,
         "beats_test_controller": total_hits > total_opponent_hits
     }
 

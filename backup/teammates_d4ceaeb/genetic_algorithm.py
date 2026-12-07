@@ -3,7 +3,7 @@ import json
 import statistics
 from multiprocessing import Pool
 
-from group20_controller import DEFAULT_GENOME
+from scott_dick_controller import DEFAULT_GENOME
 from ga_evaluate import evaluate_controller
 from ga_evaluate import validate
 
@@ -29,14 +29,10 @@ GENE_BOUNDS = [
     (0.16, 0.4),   # 17 Medium bullet time
     (0.1, 1.0),    # 18 Dodge direction blending
     (100, 400),    # 19 Respawn firing distance
-    (60, 200),     # 20 mine nearest_gap: "crowded" -> "roomy" start
-    (140, 300),    # 21 mine nearest_gap: "roomy" full membership
-    (1, 4),        # 22 mine_hits: "few" -> "many" start
-    (3, 7),        # 23 mine_hits: "many" full membership
 ]
 
 POPULATION_SIZE = 20
-GENERATIONS = 12
+GENERATIONS = 20
 ELITE_COUNT = 2
 MUTATION_RATE = 0.10
 CROSSOVER_RATE = 0.80
@@ -138,10 +134,10 @@ def run_ga():
         "validation_evolved": best_result
     }
 
-    # Saved so the result can be copied into BEST_GENOME in group20_controller.py.
-    # Only copy it if validation_evolved beats validation_hand_tuned (unseen games).
-    with open("best_genome.json", "w") as f:
-        json.dump(result, f, indent=4)
+    # YOU CAN UNCOMMENT THIS IF YOU WANT IT TO BE SAVED TO FILE
+    # note: you're going to have to copy the genome parameters into the model to observe the best in action
+    # with open("best_genome.json", "w") as f:
+    #     json.dump(result, f, indent=4)
 
     print("\nOptimization complete!")
     print("Best fitness :", best_fitness)

@@ -8,7 +8,8 @@
 #   threat FIS, position FIS -> thrust FIS (2nd stage) -> thrust
 #   threat level             -> mine FIS -> drop_mine
 #   escape-turn FIS          -> turn_rate while fleeing a mine
-# The membership-function parameters in the genome are tuned by genetic_algorithm.py.
+# The membership-function parameters in the genome are tuned by the genetic algorithm
+# at the bottom of this file:  python group20_controller.py ga
 
 from kesslergame import KesslerController # In Eclipse, the name of the library is kesslergame, not src.kesslergame
 from typing import Dict, Tuple
@@ -32,7 +33,7 @@ DEFAULT_GENOME = [
     3, 5
 ]
 
-# Genes 0-19: evolved by genetic_algorithm.py (see best_genome.json).
+# Genes 0-19: evolved by run_ga() below (see best_genome.json).
 # Genes 20-23 (mine FIS) were added later and are hand-tuned.
 # On 32 test games vs test_controller: evolved 7142 hits / 63 deaths, hand-tuned DEFAULT 6134 / 71.
 BEST_GENOME = [47.35496204287006, 110.02642290860545, 121.86854273940207, 301.47837127764626, 34.7265794035354, 
@@ -554,3 +555,276 @@ class Group20Controller(KesslerController):
     @property
     def name(self) -> str:
         return "ECE 449 Group 20 Project - Mallampalli, Wang, Amir"
+
+# ======================================================================
+# Genetic algorithm (genetic fuzzy tree optimization)
+#
+# Usage (needs test_controller.py from the Kessler examples in the same folder):
+#   python group20_controller.py ga         # evolve a genome -> best_genome.json
+#   python group20_controller.py validate   # compare BEST_GENOME vs DEFAULT_GENOME
+#
+# Nothing below runs when the game imports this file as a controller.
+# ======================================================================
+
+import random
+import json
+from kesslergame import Scenario, TrainerEnvironment, GraphicsType
+
+# Each gene's minimum and maximum allowed value
+GENE_BOUNDS = [
+    (20, 150),     # 0  Near asteroid threshold
+    (70, 250),     # 1  End of near membership
+    (70, 250),     # 2  Start of far membership
+    (200, 500),    # 3  End of far membership
+    (10, 100),     # 4  closing_speed: end of "slow" full membership
+    (110, 300),    # 5  closing_speed: start of "fast" full membership
+    (0.1, 0.45),   # 6  proximity_level low/high breakpoint A
+    (0.55, 0.9),   # 7  proximity_level low/high breakpoint B
+    (0.2, 1.0),    # 8  t_close: "soon" full membership ends
+    (1.1, 2.5),    # 9  t_close: "late" full membership starts
+    (5, 40),       # 10 clearance: "tight" full membership ends
+    (50, 140),     # 11 clearance: "wide" full membership starts
+    (0.1, 0.45),   # 12 threat_level low/high breakpoint A
+    (0.55, 0.9),   # 13 threat_level low/high breakpoint B
+    (-0.8, -0.05), # 14 facing breakpoint A
+    (0.05, 0.8),   # 15 facing breakpoint B
+    (0.05, 0.15),  # 16 Small bullet time
+    (0.16, 0.4),   # 17 Medium bullet time
+    (0.1, 1.0),    # 18 Dodge direction blending
+    (100, 400),    # 19 Respawn firing distance
+    (60, 200),     # 20 mine nearest_gap: "crowded" -> "roomy" start
+    (140, 300),    # 21 mine nearest_gap: "roomy" full membership
+    (1, 4),        # 22 mine_hits: "few" -> "many" start
+    (3, 7),        # 23 mine_hits: "many" full membership
+]
+
+POPULATION_SIZE = 20
+GENERATIONS = 12
+ELITE_COUNT = 2
+MUTATION_RATE = 0.10
+CROSSOVER_RATE = 0.80
+
+NUM_GAMES = 8              # training games per genome (more games = less overfitting)
+NUM_VALIDATION_GAMES = 16  # unseen games used to check the result
+NUM_ASTEROIDS = 10
+MAP_SIZE = (1000, 800)
+TIME_LIMIT = 60
+BASE_SEED = 1000
+VALIDATION_SEED = 9000
+
+GAME_SETTINGS = {
+    'perf_tracker': False,
+    'graphics_type': GraphicsType.NoGraphics,
+    'realtime_multiplier': 1,
+    'graphics_obj': None,
+    'frequency': 30
+}
+
+
+# ---------------- fitness evaluation ----------------
+
+def create_scenario(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    return Scenario(
+        name=f"GA Evaluation {seed}",
+        num_asteroids=NUM_ASTEROIDS,
+        ship_states=[
+            {'position': (400, 400), 'angle': 90, 'lives': 3, 'team': 1, 'mines_remaining': 3},
+            {'position': (600, 400), 'angle': 90, 'lives': 3, 'team': 2, 'mines_remaining': 3},
+        ],
+        map_size=MAP_SIZE,
+        seed=seed,
+        time_limit=TIME_LIMIT,
+        ammo_limit_multiplier=0,
+        stop_if_no_ammo=False
+    )
+
+
+# Runs one game of our controller (with the given genome) vs test_controller
+def run_one_game(genome, seed):
+    from test_controller import TestController  # imported here so the controller alone needs no extra file
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    try:
+        scenario = create_scenario(seed)
+        game = TrainerEnvironment(settings=GAME_SETTINGS.copy())
+        score, perf_data = game.run(
+            scenario=scenario,
+            controllers=[Group20Controller(genome=genome), TestController()]
+        )
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+
+    candidate = score.teams[0]
+    opponent = score.teams[1]
+    return {
+        "candidate_hits": candidate.asteroids_hit,
+        "opponent_hits": opponent.asteroids_hit,
+        "candidate_deaths": candidate.deaths,
+        "opponent_deaths": opponent.deaths,
+        "candidate_accuracy": candidate.accuracy,
+        "opponent_accuracy": opponent.accuracy
+    }
+
+
+# Fitness of a genome = sum over NUM_GAMES training games
+def evaluate_controller(genome):
+    total_fitness = 0
+    for game_number in range(NUM_GAMES):
+        try:
+            results = run_one_game(genome, BASE_SEED + game_number)
+        except Exception:
+            return -1e6  # a genome that crashes the game is the worst possible
+
+        hits = results["candidate_hits"]
+        opponent_hits = results["opponent_hits"]
+        deaths = results["candidate_deaths"]
+        accuracy = results["candidate_accuracy"]
+
+        game_fitness = 10 * hits - 15 * deaths + 5 * (hits - opponent_hits)
+        game_fitness += accuracy * 0.1  # break ties using accuracy
+        total_fitness += game_fitness
+    return total_fitness
+
+
+# Plays NUM_VALIDATION_GAMES unseen games and returns the totals
+def validate(genome):
+    total_hits = 0
+    total_opponent_hits = 0
+    total_deaths = 0
+    total_accuracy = 0
+    for game_number in range(NUM_VALIDATION_GAMES):
+        results = run_one_game(genome, VALIDATION_SEED + game_number)
+        total_hits += results["candidate_hits"]
+        total_opponent_hits += results["opponent_hits"]
+        total_deaths += results["candidate_deaths"]
+        total_accuracy += results["candidate_accuracy"]
+    return {
+        "candidate_hits": total_hits,
+        "opponent_hits": total_opponent_hits,
+        "deaths": total_deaths,
+        "mean_accuracy": total_accuracy / NUM_VALIDATION_GAMES,
+        "beats_test_controller": total_hits > total_opponent_hits
+    }
+
+
+# ---------------- genetic operators ----------------
+
+def create_individual():
+    return [random.uniform(low, high) for low, high in GENE_BOUNDS]
+
+
+# Seeded with the hand-tuned genome and mutations of it, so the GA can only improve on it
+def create_population():
+    population = [DEFAULT_GENOME[:]]
+    population += [mutate(DEFAULT_GENOME[:]) for _ in range(POPULATION_SIZE // 2)]
+    while len(population) < POPULATION_SIZE:
+        population.append(create_individual())
+    return population
+
+
+def tournament_selection(population, fitness_scores, k=3):
+    candidates = random.sample(range(len(population)), k)
+    winner = max(candidates, key=lambda i: fitness_scores[i])
+    return population[winner][:]
+
+
+# Blend crossover: each child gene is a random weighted mix of the parents' genes
+def crossover(parent1, parent2):
+    child1 = []
+    child2 = []
+    for g1, g2, (low, high) in zip(parent1, parent2, GENE_BOUNDS):
+        alpha = random.random()
+        c1 = alpha * g1 + (1 - alpha) * g2
+        c2 = alpha * g2 + (1 - alpha) * g1
+        child1.append(max(low, min(high, c1)))
+        child2.append(max(low, min(high, c2)))
+    return child1, child2
+
+
+# Gaussian mutation, clipped to the gene bounds
+def mutate(individual):
+    for i, (low, high) in enumerate(GENE_BOUNDS):
+        if random.random() < MUTATION_RATE:
+            individual[i] += random.gauss(0, (high - low) * 0.10)
+            individual[i] = max(low, min(high, individual[i]))
+    return individual
+
+
+# ---------------- main GA loop ----------------
+
+def run_ga():
+    from multiprocessing import Pool
+
+    population = create_population()
+    best_individual = None
+    best_fitness = float("-inf")
+
+    pool = Pool()  # evaluate the population in parallel (one genome per CPU core)
+
+    for generation in range(GENERATIONS):
+        fitness_scores = pool.map(evaluate_controller, population)
+        generation_best = max(fitness_scores)
+        best_index = fitness_scores.index(generation_best)
+
+        if generation_best > best_fitness:
+            best_fitness = generation_best
+            best_individual = population[best_index][:]
+
+        print(f"Generation {generation + 1}: "
+              f"Best fitness = {generation_best:.2f}, "
+              f"Overall best = {best_fitness:.2f}")
+
+        # Elitism: the best genomes survive unchanged, so the best fitness never drops
+        ranked = sorted(zip(population, fitness_scores), key=lambda x: x[1], reverse=True)
+        new_population = [individual[:] for individual, score in ranked[:ELITE_COUNT]]
+
+        while len(new_population) < POPULATION_SIZE:
+            parent1 = tournament_selection(population, fitness_scores)
+            parent2 = tournament_selection(population, fitness_scores)
+            if random.random() < CROSSOVER_RATE:
+                child1, child2 = crossover(parent1, parent2)
+            else:
+                child1, child2 = parent1[:], parent2[:]
+            new_population.append(mutate(child1))
+            if len(new_population) < POPULATION_SIZE:
+                new_population.append(mutate(child2))
+
+        population = new_population
+
+    pool.close()
+    pool.join()
+
+    hand_result = validate(DEFAULT_GENOME)
+    best_result = validate(best_individual)
+
+    # Copy "genes" into BEST_GENOME only if validation_evolved beats validation_hand_tuned
+    result = {
+        "fitness": best_fitness,
+        "genes": best_individual,
+        "validation_hand_tuned": hand_result,
+        "validation_evolved": best_result
+    }
+    with open("best_genome.json", "w") as f:
+        json.dump(result, f, indent=4)
+
+    print("\nOptimization complete!")
+    print("Best fitness :", best_fitness)
+    print("Best genome  :", best_individual)
+    print("Hand-tuned   :", hand_result)
+    print("Evolved      :", best_result)
+
+
+if __name__ == "__main__":
+    import sys
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "ga":
+        random.seed(42)
+        run_ga()
+    elif mode == "validate":
+        print("BEST_GENOME   :", validate(BEST_GENOME))
+        print("DEFAULT_GENOME:", validate(DEFAULT_GENOME))
+    else:
+        print("Usage: python group20_controller.py [ga | validate]")
