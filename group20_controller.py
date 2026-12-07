@@ -29,18 +29,20 @@ DEFAULT_GENOME = [
     -0.3, 0.3,
     0.1, 0.2,
     0.5, 250,
-    150, 230,
-    3, 5
+    120, 200,
+    2, 4
 ]
 
 # Genes 0-19: evolved by run_ga() below (see best_genome.json).
 # Genes 20-23 (mine FIS) were added later and are hand-tuned.
 # On 32 test games vs test_controller: evolved 7142 hits / 63 deaths, hand-tuned DEFAULT 6134 / 71.
+# Mine genes loosened from (150, 230, 3, 5) so mines are used in most games:
+# 49 mines in 32 games (was 14), still 32/32 wins (6369 hits vs 957).
 BEST_GENOME = [47.35496204287006, 110.02642290860545, 121.86854273940207, 301.47837127764626, 34.7265794035354, 
                135.24323605461652, 0.32440140394076133, 0.6515129140985595, 0.3999628124452199, 1.499431615608769, 
                15.68174734963656, 70.30219737331458, 0.28216602167341553, 0.741726438936508, -0.33699415925022064, 
                0.32273897482879593, 0.1191443506215624, 0.3084465477664654, 0.502332251319624, 266.0860567698379,
-               150, 230, 3, 5]
+               120, 200, 2, 4]
 class Group20Controller(KesslerController):
     def __init__(self, genome=None, enable_mines=True, debug_mines=False):
         self.enable_mines = enable_mines
