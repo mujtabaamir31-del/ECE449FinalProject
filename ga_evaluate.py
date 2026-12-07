@@ -4,7 +4,7 @@ import random
 import numpy as np
 from kesslergame import (Scenario, TrainerEnvironment, GraphicsType)
 
-from scott_dick_controller import ScottDickController, DEFAULT_GENOME
+from group20_controller import Group20Controller, DEFAULT_GENOME
 from test_controller import TestController
 
 NUM_GAMES = 8          # training games per genome (more games = less overfitting)
@@ -66,7 +66,7 @@ def run_one_game(genome, seed):
         score, perf_data = game.run(
             scenario=scenario,
             controllers=[
-                ScottDickController(genome=genome), # our controller
+                Group20Controller(genome=genome), # our controller
                 TestController() # the test controller that constantly rotates and has no thrust
             ]
         )

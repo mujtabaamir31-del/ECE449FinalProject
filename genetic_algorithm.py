@@ -3,7 +3,7 @@ import json
 import statistics
 from multiprocessing import Pool
 
-from scott_dick_controller import DEFAULT_GENOME
+from group20_controller import DEFAULT_GENOME
 from ga_evaluate import evaluate_controller
 from ga_evaluate import validate
 
@@ -138,7 +138,7 @@ def run_ga():
         "validation_evolved": best_result
     }
 
-    # Saved so the result can be copied into BEST_GENOME in scott_dick_controller.py.
+    # Saved so the result can be copied into BEST_GENOME in group20_controller.py.
     # Only copy it if validation_evolved beats validation_hand_tuned (unseen games).
     with open("best_genome.json", "w") as f:
         json.dump(result, f, indent=4)

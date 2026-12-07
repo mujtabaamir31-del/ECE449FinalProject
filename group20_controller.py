@@ -1,4 +1,5 @@
-# ECE 449 Intelligent Systems Engineering, Fall 2026 - Group Project
+# ECE 449 Intelligent Systems Engineering, Fall 2026 - Group 20 Project
+# Members: Sai Raghava Chowdary Mallampalli, Yifei Wang Jr, Mujtaba Amir
 # Genetic fuzzy tree controller for the Kessler Game (v2.4.0).
 # Built on Dr. Scott Dick's demonstration controller (targeting FIS + intercept math).
 #
@@ -39,7 +40,7 @@ BEST_GENOME = [47.35496204287006, 110.02642290860545, 121.86854273940207, 301.47
                15.68174734963656, 70.30219737331458, 0.28216602167341553, 0.741726438936508, -0.33699415925022064, 
                0.32273897482879593, 0.1191443506215624, 0.3084465477664654, 0.502332251319624, 266.0860567698379,
                150, 230, 3, 5]
-class ScottDickController(KesslerController):
+class Group20Controller(KesslerController):
     def __init__(self, genome=None, enable_mines=True, debug_mines=False):
         self.enable_mines = enable_mines
         self.debug_mines = debug_mines
@@ -552,4 +553,4 @@ class ScottDickController(KesslerController):
 
     @property
     def name(self) -> str:
-        return "ScottDick Controller"
+        return "ECE 449 Group 20 Project - Mallampalli, Wang, Amir"

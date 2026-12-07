@@ -1,4 +1,4 @@
-# Head-to-head: ScottDickController (team 1) vs TestController (team 2).
+# Head-to-head: Group20Controller (team 1) vs TestController (team 2).
 # Usage:
 #   .venv/bin/python run_match.py          # with graphics window
 #   .venv/bin/python run_match.py --fast   # no graphics, max speed
@@ -7,7 +7,7 @@ import time
 
 from kesslergame import Scenario, KesslerGame, TrainerEnvironment, GraphicsType
 from test_controller import TestController
-from scott_dick_controller import ScottDickController
+from group20_controller import Group20Controller
 
 scenario = Scenario(name='Test Scenario',
                     num_asteroids=5,
@@ -30,7 +30,7 @@ game = TrainerEnvironment(settings=settings) if fast else KesslerGame(settings=s
 
 pre = time.perf_counter()
 score, perf_data = game.run(scenario=scenario,
-                            controllers=[ScottDickController(), TestController()])
+                            controllers=[Group20Controller(), TestController()])
 
 print('Scenario eval time: ' + str(time.perf_counter() - pre))
 print(score.stop_reason)
